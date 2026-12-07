@@ -321,6 +321,17 @@ const classPrice = (cls, customers) => {
 // rule applies.
 const classType = (cls, customers) => customers.find((c) => c.id === cls.customerId)?.classType || "private";
 
+// A session can have more than one trainer: the main one (trainerId) plus any
+// additional trainers (coTrainerIds). These helpers are the single place that
+// knows how, so every screen treats a shared session the same way.
+const sessionTrainerIds = (cls) => {
+  const extra = Array.isArray(cls.coTrainerIds) ? cls.coTrainerIds : [];
+  return [cls.trainerId, ...extra].filter((id, i, arr) => id && arr.indexOf(id) === i);
+};
+const hasTrainer = (cls, trainerId) => sessionTrainerIds(cls).includes(trainerId);
+const trainerNamesOf = (trainers, cls) =>
+  sessionTrainerIds(cls).map((id) => trainers.find((t) => t.id === id)?.name).filter(Boolean).join(" + ") || "—";
+
 // A class priced under AED 101 is a trial class — excluded entirely from commission.
 const isTrialClass = (cls, customers) => classPrice(cls, customers) < TRIAL_CLASS_THRESHOLD;
 
@@ -348,7 +359,7 @@ const commissionTierRateForPosition = (position, baseRate) => {
 // commission 0), sorted by date, so the same numbers back both the totals and
 // the per-class list.
 const trainerCommissionBreakdown = (trainer, classList, customers) => {
-  const completed = classList.filter((c) => c.trainerId === trainer.id && c.status === "completed");
+  const completed = classList.filter((c) => hasTrainer(c, trainer.id) && c.status === "completed");
   const byMonth = {};
   completed.forEach((c) => {
     const month = c.date.slice(0, 7);
@@ -365,17 +376,20 @@ const trainerCommissionBreakdown = (trainer, classList, customers) => {
     let privatePosition = 0;
     sorted.forEach((c) => {
       const price = classPrice(c, customers);
+      // A session shared by several trainers splits its commission equally between
+      // them; it still counts as one class toward each trainer's own bracket.
+      const shareOf = sessionTrainerIds(c).length || 1;
       if (isTrialClass(c, customers)) {
-        lines.push({ cls: c, price, rate: 0, commission: 0, isTrial: true });
+        lines.push({ cls: c, price, rate: 0, commission: 0, isTrial: true, shareOf });
         return;
       }
       if (classType(c, customers) === "group") {
-        lines.push({ cls: c, price, rate: GROUP_CLASS_COMMISSION_RATE, commission: price * GROUP_CLASS_COMMISSION_RATE, isTrial: false });
+        lines.push({ cls: c, price, rate: GROUP_CLASS_COMMISSION_RATE, commission: (price * GROUP_CLASS_COMMISSION_RATE) / shareOf, isTrial: false, shareOf });
         return;
       }
       privatePosition += 1;
       const rate = commissionTierRateForPosition(privatePosition, trainer.commissionRate);
-      lines.push({ cls: c, price, rate, commission: price * rate, isTrial: false });
+      lines.push({ cls: c, price, rate, commission: (price * rate) / shareOf, isTrial: false, shareOf });
     });
   });
   lines.sort((a, b) => {
@@ -586,7 +600,7 @@ function Dashboard({ trainers, customers, classes, payments }) {
   const feeBreakdown = Object.entries(feeMap).sort((a, b) => b[1] - a[1]);
 
   const commissions = trainers.map((t) => {
-    const completedClasses = periodClasses.filter((c) => c.trainerId === t.id && c.status === "completed");
+    const completedClasses = periodClasses.filter((c) => hasTrainer(c, t.id) && c.status === "completed");
     const completed = completedClasses.length;
     const completedHours = completedClasses.reduce((s, c) => s + sessionDurationHours(c), 0);
     const commissionEarned = trainerCommission(t, periodClasses, customers);
@@ -1523,7 +1537,7 @@ function Customers({ customers, setCustomers, insertCustomer, payments, setPayme
                     <tr key={c.id} className="border-t border-gray-100">
                       <td className="px-3 py-2 text-green-700 whitespace-nowrap">{c.date}</td>
                       <td className="px-3 py-2 text-green-700 whitespace-nowrap">{formatTime12h(c.time)}</td>
-                      <td className="px-3 py-2 text-green-700 whitespace-nowrap">{trainers.find((t) => t.id === c.trainerId)?.name || "—"}</td>
+                      <td className="px-3 py-2 text-green-700 whitespace-nowrap">{trainerNamesOf(trainers, c)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -1548,7 +1562,7 @@ function Customers({ customers, setCustomers, insertCustomer, payments, setPayme
                     <tr key={c.id} className="border-t border-gray-100">
                       <td className="px-3 py-2 text-green-700 whitespace-nowrap">{c.date}</td>
                       <td className="px-3 py-2 text-green-700 whitespace-nowrap">{formatTime12h(c.time)}</td>
-                      <td className="px-3 py-2 text-green-700 whitespace-nowrap">{trainers.find((t) => t.id === c.trainerId)?.name || "—"}</td>
+                      <td className="px-3 py-2 text-green-700 whitespace-nowrap">{trainerNamesOf(trainers, c)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -1767,7 +1781,7 @@ function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeO
         if (!trainer) return null;
         const nameOfCustomer = (id) => customers.find((c) => c.id === id)?.name || "—";
         const trainerClasses = [...classes]
-          .filter((c) => c.trainerId === detailTrainerId)
+          .filter((c) => hasTrainer(c, detailTrainerId))
           .sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time));
         const scheduled = trainerClasses.filter((c) => c.status === "scheduled");
         const completed = trainerClasses.filter((c) => c.status === "completed");
@@ -2187,7 +2201,7 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
   const [editingId, setEditingId] = useState(null);
   const activeCustomers = customers.filter((c) => (c.status || "active") === "active");
   const defaultCustomerId = activeCustomers[0]?.id || customers[0]?.id;
-  const blankForm = { date: todayISO(), time: "07:00", endTime: "08:00", trainerId: trainers[0]?.id, customerId: defaultCustomerId };
+  const blankForm = { date: todayISO(), time: "07:00", endTime: "08:00", trainerId: trainers[0]?.id, coTrainerIds: [], customerId: defaultCustomerId };
   const [form, setForm] = useState(blankForm);
   const [extraSessions, setExtraSessions] = useState([]); // additional {date, time, endTime} rows for batch-booking
   const [batchSummary, setBatchSummary] = useState("");
@@ -2249,12 +2263,12 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
 
   const filteredClasses = classes
     .filter((c) => !customerFilter.trim() || nameOf(customers, c.customerId).toLowerCase().includes(customerFilter.trim().toLowerCase()))
-    .filter((c) => !trainerFilter || c.trainerId === trainerFilter);
+    .filter((c) => !trainerFilter || hasTrainer(c, trainerFilter));
 
   const exportSessionsCSV = () => {
     const rows = [...filteredClasses]
       .sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time))
-      .map((c) => [c.date, formatTime12h(c.time), nameOf(trainers, c.trainerId), nameOf(customers, c.customerId), locationOf(c.customerId), c.status]);
+      .map((c) => [c.date, formatTime12h(c.time), trainerNamesOf(trainers, c), nameOf(customers, c.customerId), locationOf(c.customerId), c.status]);
     downloadCSV(
       `click-a-yoga-sessions-${new Date().toISOString().slice(0, 10)}.csv`,
       ["Date", "Time", "Trainer", "Customer", "Location", "Status"],
@@ -2279,7 +2293,7 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
       const total = h * 60 + m + 60;
       return `${String(Math.floor(total / 60) % 24).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
     })();
-    setForm({ date: c.date, time: c.time, endTime: c.endTime || fallbackEnd, trainerId: c.trainerId, customerId: c.customerId });
+    setForm({ date: c.date, time: c.time, endTime: c.endTime || fallbackEnd, trainerId: c.trainerId, coTrainerIds: Array.isArray(c.coTrainerIds) ? c.coTrainerIds : [], customerId: c.customerId });
     setExtraSessions([]);
     setBatchSummary("");
     setCustomerSearch(nameOf(customers, c.customerId));
@@ -2315,14 +2329,19 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
   // day (excluding the session being edited, so saving an unrelated change to it
   // doesn't flag itself). Using find() rather than some() so the warning can name
   // exactly which existing session it clashes with.
+  const formTrainerIds = [form.trainerId, ...(form.coTrainerIds || [])].filter((id, i, arr) => id && arr.indexOf(id) === i);
+  const sessionHasFormTrainer = (c) => sessionTrainerIds(c).some((id) => formTrainerIds.includes(id));
   const trainerConflictClass = classes.find(
     (c) =>
       c.id !== editingId &&
-      c.trainerId === form.trainerId &&
+      sessionHasFormTrainer(c) &&
       c.date === form.date &&
       rangesOverlap(parseHM(form.time), parseHM(form.endTime), parseHM(c.time), sessionEndMinutes(c))
   );
   const trainerConflict = !!trainerConflictClass;
+  const conflictingTrainerNames = trainerConflictClass
+    ? sessionTrainerIds(trainerConflictClass).filter((id) => formTrainerIds.includes(id)).map((id) => nameOf(trainers, id))
+    : [];
   // A customer can't be in two overlapping sessions either, regardless of trainer.
   const customerConflictClass = classes.find(
     (c) =>
@@ -2344,7 +2363,7 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
   })();
   // A trainer can't be booked on a day they've booked off.
   const trainerOnLeave = (timeOff || []).some(
-    (o) => o.trainerId === form.trainerId && form.date >= o.startDate && form.date <= o.endDate
+    (o) => formTrainerIds.includes(o.trainerId) && form.date >= o.startDate && form.date <= o.endDate
   );
   const canSubmit = !trainerConflict && !customerConflict && !customerOutOfClasses && !trainerOnLeave;
 
@@ -2354,7 +2373,7 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
     if (!form.trainerId) return { prev: null, next: null };
     const key = `${form.date}${form.time}`;
     const sameTrainer = classes
-      .filter((c) => c.trainerId === form.trainerId && c.id !== editingId)
+      .filter((c) => hasTrainer(c, form.trainerId) && c.id !== editingId)
       .sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
     let prev = null;
     let next = null;
@@ -2386,7 +2405,18 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
     try {
       if (editingId) {
         if (!canSubmit) return;
-        setClasses((cs) => cs.map((c) => (c.id === editingId ? { ...c, ...form } : c)));
+        setClasses((cs) =>
+          cs.map((c) => {
+            if (c.id !== editingId) return c;
+            // coTrainerIds is only written when it's in use (or was before), so a
+            // database without the column keeps working for ordinary sessions.
+            const { coTrainerIds: _ignored, ...rest } = form;
+            const co = (form.coTrainerIds || []).filter((id) => id !== form.trainerId);
+            const next = { ...c, ...rest };
+            if (co.length || (Array.isArray(c.coTrainerIds) && c.coTrainerIds.length)) next.coTrainerIds = co;
+            return next;
+          })
+        );
         setOpen(false);
         return;
       }
@@ -2410,17 +2440,21 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
         if (end <= start) { skipped++; return; }
 
         const trainerBusy =
-          classes.some((c) => c.trainerId === form.trainerId && c.date === date && rangesOverlap(start, end, parseHM(c.time), sessionEndMinutes(c))) ||
+          classes.some((c) => sessionHasFormTrainer(c) && c.date === date && rangesOverlap(start, end, parseHM(c.time), sessionEndMinutes(c))) ||
           occupiedTrainer.some((o) => o.date === date && rangesOverlap(start, end, o.start, o.end));
         const customerBusy =
           classes.some((c) => c.customerId === form.customerId && c.date === date && rangesOverlap(start, end, parseHM(c.time), sessionEndMinutes(c))) ||
           occupiedCustomer.some((o) => o.date === date && rangesOverlap(start, end, o.start, o.end));
-        const onLeave = (timeOff || []).some((o) => o.trainerId === form.trainerId && date >= o.startDate && date <= o.endDate);
+        const onLeave = (timeOff || []).some((o) => formTrainerIds.includes(o.trainerId) && date >= o.startDate && date <= o.endDate);
 
         if (trainerBusy || customerBusy || onLeave || toCreate.length >= capacity) { skipped++; return; }
         occupiedTrainer.push({ date, start, end });
         occupiedCustomer.push({ date, start, end });
-        toCreate.push({ id: uid("cl"), status: "scheduled", date, time, endTime, trainerId: form.trainerId, customerId: form.customerId });
+        const extraTrainers = (form.coTrainerIds || []).filter((id) => id !== form.trainerId);
+        toCreate.push({
+          id: uid("cl"), status: "scheduled", date, time, endTime, trainerId: form.trainerId, customerId: form.customerId,
+          ...(extraTrainers.length ? { coTrainerIds: extraTrainers } : {}),
+        });
       });
 
       if (toCreate.length) {
@@ -2627,7 +2661,7 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
                 <tr key={c.id} className="border-t border-gray-100">
                   <td className="px-4 py-3 text-green-900">{c.date}</td>
                   <td className="px-4 py-3 text-green-700">{formatTime12h(c.time)}</td>
-                  <td className="px-4 py-3 text-green-700">{nameOf(trainers, c.trainerId)}</td>
+                  <td className="px-4 py-3 text-green-700">{trainerNamesOf(trainers, c)}</td>
                   <td className="px-4 py-3 text-green-700">{nameOf(customers, c.customerId)}</td>
                   <td className="px-4 py-3 text-green-700">{locationOf(c.customerId)}</td>
                   <td className="px-4 py-3">
@@ -2686,7 +2720,7 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
                   <div className="flex items-center gap-3 flex-wrap">
                     <span className="text-sm font-medium text-green-900 w-14">{formatTime12h(c.time)}</span>
                     <div className="text-sm text-green-700">
-                      <span className="text-green-900">{nameOf(trainers, c.trainerId)}</span> · {nameOf(customers, c.customerId)}
+                      <span className="text-green-900">{trainerNamesOf(trainers, c)}</span> · {nameOf(customers, c.customerId)}
                     </div>
                     <span className="flex items-center gap-1 text-xs text-green-600">
                       <MapPin size={12} /> {locationOf(c.customerId)}
@@ -2757,9 +2791,9 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
                                 className={`w-full text-left text-[10px] leading-tight px-1.5 py-1 rounded border-l-2 ${trainerColor(c.trainerId).bg} ${trainerColor(c.trainerId).text} ${trainerColor(c.trainerId).bar} ${
                                   c.status === "completed" ? "opacity-60" : ""
                                 }`}
-                                title={`${nameOf(trainers, c.trainerId)} · ${nameOf(customers, c.customerId)} · ${locationOf(c.customerId)} · ${c.status}`}
+                                title={`${trainerNamesOf(trainers, c)} · ${nameOf(customers, c.customerId)} · ${locationOf(c.customerId)} · ${c.status}`}
                               >
-                                <div className="font-medium">{formatTime12h(c.time)} {firstName(nameOf(trainers, c.trainerId))}</div>
+                                <div className="font-medium">{formatTime12h(c.time)} {sessionTrainerIds(c).map((id) => firstName(nameOf(trainers, id))).join("+")}</div>
                                 <div className="truncate">{nameOf(customers, c.customerId)}</div>
                               </button>
                             ))}
@@ -2813,9 +2847,9 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
                         className={`w-full text-left text-[10px] leading-tight px-1.5 py-1 rounded border-l-2 ${trainerColor(c.trainerId).bg} ${trainerColor(c.trainerId).text} ${trainerColor(c.trainerId).bar} ${
                           c.status === "completed" ? "opacity-60" : ""
                         }`}
-                        title={`${nameOf(trainers, c.trainerId)} · ${nameOf(customers, c.customerId)} · ${locationOf(c.customerId)} · ${c.status}`}
+                        title={`${trainerNamesOf(trainers, c)} · ${nameOf(customers, c.customerId)} · ${locationOf(c.customerId)} · ${c.status}`}
                       >
-                        <div className="truncate font-medium">{formatTime12h(c.time)} {firstName(nameOf(trainers, c.trainerId))}</div>
+                        <div className="truncate font-medium">{formatTime12h(c.time)} {sessionTrainerIds(c).map((id) => firstName(nameOf(trainers, id))).join("+")}</div>
                         <div className="truncate opacity-70">{locationOf(c.customerId)}</div>
                       </button>
                     ))}
@@ -2833,7 +2867,7 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
             <span className="font-medium text-green-900">{cancelTarget.date} at {formatTime12h(cancelTarget.time)}</span>
           </p>
           <p className="text-sm text-green-700 mb-5">
-            {nameOf(trainers, cancelTarget.trainerId)} · {nameOf(customers, cancelTarget.customerId)}
+            {trainerNamesOf(trainers, cancelTarget)} · {nameOf(customers, cancelTarget.customerId)}
           </p>
           <p className="text-xs text-green-600 mb-5">
             This will remove the session from the calendar and refund the class back to the customer's remaining balance. This can't be undone.
@@ -2861,23 +2895,52 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
             <input type="time" className={inputCls} value={form.endTime} onChange={(e) => setForm({ ...form, endTime: e.target.value })} />
           </Field>
           <Field label="Trainer">
-            <select className={inputCls} value={form.trainerId} onChange={(e) => setForm({ ...form, trainerId: e.target.value })}>
+            <select
+              className={inputCls}
+              value={form.trainerId}
+              onChange={(e) => setForm({ ...form, trainerId: e.target.value, coTrainerIds: (form.coTrainerIds || []).filter((id) => id !== e.target.value) })}
+            >
               {trainers.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
             </select>
           </Field>
+          {trainers.length > 1 && (
+            <div className="mb-3">
+              <span className="block text-xs text-green-700 mb-1">Additional trainers (optional — commission is split equally)</span>
+              <div className="flex flex-wrap gap-2">
+                {trainers.filter((t) => t.id !== form.trainerId).map((t) => {
+                  const on = (form.coTrainerIds || []).includes(t.id);
+                  return (
+                    <button
+                      type="button"
+                      key={t.id}
+                      onClick={() =>
+                        setForm({
+                          ...form,
+                          coTrainerIds: on ? (form.coTrainerIds || []).filter((id) => id !== t.id) : [...(form.coTrainerIds || []), t.id],
+                        })
+                      }
+                      className={`px-3 py-1.5 rounded-full text-xs border ${on ? "bg-green-700 text-white border-green-700" : "border-green-100 text-green-700 hover:bg-green-50"}`}
+                    >
+                      {t.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           {trainerConflict && (
             <div className="flex items-center gap-1 text-xs bg-red-50 text-red-600 rounded-md px-3 py-2 mb-3">
-              <AlertTriangle size={13} /> {nameOf(trainers, form.trainerId)} already has a booking with {nameOf(customers, trainerConflictClass.customerId)} at {formatTime12h(trainerConflictClass.time)}–{formatTime12h(minutesToHM(sessionEndMinutes(trainerConflictClass)))} on {trainerConflictClass.date}.
+              <AlertTriangle size={13} /> {conflictingTrainerNames.join(" and ")} {conflictingTrainerNames.length > 1 ? "already have" : "already has"} a booking with {nameOf(customers, trainerConflictClass.customerId)} at {formatTime12h(trainerConflictClass.time)}–{formatTime12h(minutesToHM(sessionEndMinutes(trainerConflictClass)))} on {trainerConflictClass.date}.
             </div>
           )}
           {!trainerConflict && trainerOnLeave && (
             <div className="flex items-center gap-1 text-xs bg-red-50 text-red-600 rounded-md px-3 py-2 mb-3">
-              <AlertTriangle size={13} /> This trainer has booked time off covering this date.
+              <AlertTriangle size={13} /> A selected trainer has booked time off covering this date.
             </div>
           )}
           {customerConflict && (
             <div className="flex items-center gap-1 text-xs bg-red-50 text-red-600 rounded-md px-3 py-2 mb-3">
-              <AlertTriangle size={13} /> {nameOf(customers, form.customerId)} already has a booking with {nameOf(trainers, customerConflictClass.trainerId)} at {formatTime12h(customerConflictClass.time)}–{formatTime12h(minutesToHM(sessionEndMinutes(customerConflictClass)))} on {customerConflictClass.date}.
+              <AlertTriangle size={13} /> {nameOf(customers, form.customerId)} already has a booking with {trainerNamesOf(trainers, customerConflictClass)} at {formatTime12h(customerConflictClass.time)}–{formatTime12h(minutesToHM(sessionEndMinutes(customerConflictClass)))} on {customerConflictClass.date}.
             </div>
           )}
           {(trainerNeighborSessions.prev || trainerNeighborSessions.next) && (
@@ -3025,7 +3088,7 @@ function Utilization({ trainers, classes, customers }) {
   const periodClasses = classes.filter((c) => inPeriod(c.date));
 
   const commissions = trainers.map((t) => {
-    const completedClasses = periodClasses.filter((c) => c.trainerId === t.id && c.status === "completed");
+    const completedClasses = periodClasses.filter((c) => hasTrainer(c, t.id) && c.status === "completed");
     const completed = completedClasses.length;
     const completedHours = completedClasses.reduce((s, c) => s + sessionDurationHours(c), 0);
     const commissionEarned = trainerCommission(t, periodClasses, customers);
@@ -3054,7 +3117,9 @@ function Utilization({ trainers, classes, customers }) {
     .filter((c) => c.status === "completed")
     .forEach((c) => {
       if (!dailyMap[c.date]) dailyMap[c.date] = {};
-      dailyMap[c.date][c.trainerId] = (dailyMap[c.date][c.trainerId] || 0) + sessionDurationHours(c);
+      sessionTrainerIds(c).forEach((tid) => {
+        dailyMap[c.date][tid] = (dailyMap[c.date][tid] || 0) + sessionDurationHours(c);
+      });
     });
   const dailyRows = Object.entries(dailyMap)
     .map(([date, byTrainer]) => ({ date, byTrainer, total: Object.values(byTrainer).reduce((s, n) => s + n, 0) }))
@@ -3079,7 +3144,7 @@ function Utilization({ trainers, classes, customers }) {
     let completed = 0;
     let upcoming = 0;
     weekClasses
-      .filter((c) => c.trainerId === t.id)
+      .filter((c) => hasTrainer(c, t.id))
       .forEach((c) => {
         counts[dayIndex(c.date)]++;
         if (c.status === "completed") completed++;
@@ -3349,7 +3414,7 @@ function CommissionTab({ trainers, classes, customers }) {
                         )}
                       </td>
                       <td className="py-2 pr-3 text-right text-green-700">{AED(l.price)}</td>
-                      <td className="py-2 pr-3 text-right text-green-700">{l.isTrial ? "—" : `${Math.round(l.rate * 100)}%`}</td>
+                      <td className="py-2 pr-3 text-right text-green-700">{l.isTrial ? "—" : `${Math.round(l.rate * 100)}%${l.shareOf > 1 ? ` ÷ ${l.shareOf}` : ""}`}</td>
                       <td className="py-2 pr-3 text-right text-green-900 font-medium">{AED(l.commission)}</td>
                     </tr>
                   ))}
@@ -3537,7 +3602,7 @@ function LoginScreen() {
 function TrainerPortal({ trainer, classes, setClasses, customers, userEmail }) {
   const [sortDir, setSortDir] = useState("asc");
 
-  const myClasses = classes.filter((c) => c.trainerId === trainer.id);
+  const myClasses = classes.filter((c) => hasTrainer(c, trainer.id));
   const nameOf = (id) => customers.find((c) => c.id === id)?.name || "—";
   const locationOf = (id) => customers.find((c) => c.id === id)?.location || "—";
 
@@ -3560,7 +3625,7 @@ function TrainerPortal({ trainer, classes, setClasses, customers, userEmail }) {
   const toggleComplete = (id) => {
     setClasses((cs) =>
       cs.map((c) => {
-        if (c.id !== id || c.trainerId !== trainer.id) return c;
+        if (c.id !== id || !hasTrainer(c, trainer.id)) return c;
         if (c.status !== "completed" && isFutureSession(c)) return c;
         return { ...c, status: c.status === "completed" ? "scheduled" : "completed" };
       })
@@ -3708,7 +3773,7 @@ function TrainerPortal({ trainer, classes, setClasses, customers, userEmail }) {
                       )}
                     </td>
                     <td className="py-2 pr-3 text-right text-green-700">{AED(l.price)}</td>
-                    <td className="py-2 pr-3 text-right text-green-700">{l.isTrial ? "—" : `${Math.round(l.rate * 100)}%`}</td>
+                    <td className="py-2 pr-3 text-right text-green-700">{l.isTrial ? "—" : `${Math.round(l.rate * 100)}%${l.shareOf > 1 ? ` ÷ ${l.shareOf}` : ""}`}</td>
                     <td className="py-2 pr-3 text-right text-green-900 font-medium">{AED(l.commission)}</td>
                   </tr>
                 ))}
