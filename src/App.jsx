@@ -332,6 +332,27 @@ const hasTrainer = (cls, trainerId) => sessionTrainerIds(cls).includes(trainerId
 const trainerNamesOf = (trainers, cls) =>
   sessionTrainerIds(cls).map((id) => trainers.find((t) => t.id === id)?.name).filter(Boolean).join(" + ") || "—";
 
+// ---- Trainer availability: weekly off days + booked leave ----
+const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const WEEKDAYS_LONG = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const weekdayOf = (dateStr) => new Date(`${dateStr}T00:00:00`).getDay();
+const LEAVE_TYPES = [
+  { id: "annual", label: "Annual leave" },
+  { id: "sick", label: "Sick leave" },
+  { id: "other", label: "Other" },
+];
+const leaveLabel = (o) => LEAVE_TYPES.find((l) => l.id === o.leaveType)?.label || "Time off";
+// Why a trainer can't be booked on a date (weekly off day, or booked leave), or
+// null if they're available. One place decides, so every booking check agrees.
+const trainerUnavailableReason = (trainer, dateStr, timeOff) => {
+  if (!trainer || !dateStr) return null;
+  const weekly = Array.isArray(trainer.weeklyOff) ? trainer.weeklyOff : [];
+  if (weekly.includes(weekdayOf(dateStr))) return `${trainer.name} has a weekly off on ${WEEKDAYS_LONG[weekdayOf(dateStr)]}s`;
+  const leave = (timeOff || []).find((o) => o.trainerId === trainer.id && dateStr >= o.startDate && dateStr <= o.endDate);
+  if (leave) return `${trainer.name} is on ${leaveLabel(leave).toLowerCase()} (${leave.startDate} to ${leave.endDate})`;
+  return null;
+};
+
 // A class priced under AED 101 is a trial class — excluded entirely from commission.
 const isTrialClass = (cls, customers) => classPrice(cls, customers) < TRIAL_CLASS_THRESHOLD;
 
@@ -1660,13 +1681,13 @@ function Customers({ customers, setCustomers, insertCustomer, payments, setPayme
 function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeOff, onViewSchedule }) {
   const [open, setOpen] = useState(false);
   const [editingId, setEditingId] = useState(null);
-  const blankForm = { name: "", cred: "", baseSalary: 2000, commissionRate: 0.2, monthlyTarget: 130, authEmail: "" };
+  const blankForm = { name: "", cred: "", baseSalary: 2000, commissionRate: 0.2, monthlyTarget: 130, weeklyOff: [], authEmail: "" };
   const [form, setForm] = useState(blankForm);
   const [detailTrainerId, setDetailTrainerId] = useState(null);
   const [deleteTrainerTarget, setDeleteTrainerTarget] = useState(null);
 
   const [timeOffOpen, setTimeOffOpen] = useState(false);
-  const blankTimeOffForm = { startDate: todayISO(), endDate: todayISO(), reason: "" };
+  const blankTimeOffForm = { startDate: todayISO(), endDate: todayISO(), leaveType: "annual", reason: "" };
   const [timeOffForm, setTimeOffForm] = useState(blankTimeOffForm);
 
   const startAdd = () => {
@@ -1677,16 +1698,27 @@ function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeO
 
   const startEdit = (t) => {
     setEditingId(t.id);
-    setForm({ name: t.name, cred: t.cred, baseSalary: t.baseSalary, commissionRate: t.commissionRate, monthlyTarget: t.monthlyTarget, authEmail: t.authEmail || "" });
+    setForm({ name: t.name, cred: t.cred, baseSalary: t.baseSalary, commissionRate: t.commissionRate, monthlyTarget: t.monthlyTarget, weeklyOff: Array.isArray(t.weeklyOff) ? t.weeklyOff : [], authEmail: t.authEmail || "" });
     setOpen(true);
   };
 
   const submit = () => {
     if (!form.name) return;
     if (editingId) {
-      setTrainers((ts) => ts.map((t) => (t.id === editingId ? { ...t, ...form } : t)));
+      // weeklyOff is only written when it's in use (or was before), so a database
+      // without that column keeps working for trainers who don't use it.
+      const { weeklyOff, ...rest } = form;
+      setTrainers((ts) =>
+        ts.map((t) => {
+          if (t.id !== editingId) return t;
+          const next = { ...t, ...rest };
+          if (weeklyOff.length || (Array.isArray(t.weeklyOff) && t.weeklyOff.length)) next.weeklyOff = weeklyOff;
+          return next;
+        })
+      );
     } else {
-      setTrainers((ts) => [...ts, { id: uid("t"), ...form }]);
+      const { weeklyOff, ...rest } = form;
+      setTrainers((ts) => [...ts, { id: uid("t"), ...rest, ...(weeklyOff.length ? { weeklyOff } : {}) }]);
     }
     setForm(blankForm);
     setOpen(false);
@@ -1703,7 +1735,10 @@ function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeO
 
   const addTimeOff = (trainerId) => {
     if (!timeOffForm.startDate || !timeOffForm.endDate) return;
-    setTimeOff((tos) => [...tos, { id: uid("off"), trainerId, ...timeOffForm }]);
+    // leaveType is left off for "Other" so that plain entries keep saving even on
+    // a database that hasn't had the leave-type column added yet.
+    const { leaveType, ...rest } = timeOffForm;
+    setTimeOff((tos) => [...tos, { id: uid("off"), trainerId, ...rest, ...(leaveType !== "other" ? { leaveType } : {}) }]);
     setTimeOffForm(blankTimeOffForm);
     setTimeOffOpen(false);
   };
@@ -1741,6 +1776,10 @@ function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeO
               <span>Base salary</span><span className="text-green-900">{AED(t.baseSalary)}/mo</span>
               <span>Base commission</span><span className="text-green-900">{Math.round(t.commissionRate * 100)}% (1st–50th private class/mo) · 30% (51st–100th) · 40% (101st+)</span>
               <span>Monthly target</span><span className="text-green-900">{t.monthlyTarget} hours</span>
+              <span>Weekly off</span>
+              <span className="text-green-900">
+                {Array.isArray(t.weeklyOff) && t.weeklyOff.length ? t.weeklyOff.map((d) => WEEKDAYS_SHORT[d]).join(", ") : "None"}
+              </span>
             </div>
             <div className="text-[11px] text-green-600 mt-2">Group classes always pay a flat 10%, regardless of volume. Trial classes (under AED {TRIAL_CLASS_THRESHOLD}) earn no commission and don't count toward the bracket.</div>
             {t.authEmail ? (
@@ -1834,18 +1873,20 @@ function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeO
                   <tr>
                     <th className="text-left px-3 py-2">From</th>
                     <th className="text-left px-3 py-2">To</th>
+                    <th className="text-left px-3 py-2">Type</th>
                     <th className="text-left px-3 py-2">Reason</th>
                     <th className="text-left px-3 py-2"></th>
                   </tr>
                 </thead>
                 <tbody>
                   {myTimeOff.length === 0 && (
-                    <tr><td colSpan={4} className="px-3 py-3 text-green-600 text-center text-xs">No time off booked.</td></tr>
+                    <tr><td colSpan={5} className="px-3 py-3 text-green-600 text-center text-xs">No time off booked.</td></tr>
                   )}
                   {myTimeOff.map((o) => (
                     <tr key={o.id} className="border-t border-gray-100">
                       <td className="px-3 py-2 text-green-700 whitespace-nowrap">{o.startDate}</td>
                       <td className="px-3 py-2 text-green-700 whitespace-nowrap">{o.endDate}</td>
+                      <td className="px-3 py-2 text-green-700 whitespace-nowrap">{leaveLabel(o)}</td>
                       <td className="px-3 py-2 text-green-700">{o.reason || "—"}</td>
                       <td className="px-3 py-2">
                         <button onClick={() => removeTimeOff(o.id)} className="text-green-600 hover:text-red-500" title="Remove this time off">
@@ -1866,9 +1907,24 @@ function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeO
                 <Field label="To">
                   <input type="date" className={inputCls} value={timeOffForm.endDate} onChange={(e) => setTimeOffForm({ ...timeOffForm, endDate: e.target.value })} />
                 </Field>
-                <Field label="Reason (optional)">
-                  <input className={inputCls} value={timeOffForm.reason} onChange={(e) => setTimeOffForm({ ...timeOffForm, reason: e.target.value })} placeholder="e.g. Annual leave" />
+                <Field label="Type">
+                  <select className={inputCls} value={timeOffForm.leaveType} onChange={(e) => setTimeOffForm({ ...timeOffForm, leaveType: e.target.value })}>
+                    {LEAVE_TYPES.map((l) => <option key={l.id} value={l.id}>{l.label}</option>)}
+                  </select>
                 </Field>
+                <Field label="Note (optional)">
+                  <input className={inputCls} value={timeOffForm.reason} onChange={(e) => setTimeOffForm({ ...timeOffForm, reason: e.target.value })} placeholder="e.g. Family trip" />
+                </Field>
+                {(() => {
+                  const clash = classes.filter(
+                    (c) => hasTrainer(c, detailTrainerId) && c.status === "scheduled" && c.date >= timeOffForm.startDate && c.date <= timeOffForm.endDate
+                  ).length;
+                  return clash > 0 ? (
+                    <div className="flex items-center gap-1 text-xs bg-red-50 text-red-600 rounded-md px-3 py-2">
+                      <AlertTriangle size={13} /> {clash} session{clash === 1 ? " is" : "s are"} already scheduled in this period. They won't move automatically, so reschedule or cancel them.
+                    </div>
+                  ) : null;
+                })()}
                 <div className="flex gap-2">
                   <button onClick={() => setTimeOffOpen(false)} className="flex-1 border border-green-200 text-green-700 rounded-md py-2 text-sm hover:bg-white">
                     Cancel
@@ -1902,6 +1958,26 @@ function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeO
           <Field label="Base commission rate (% — applies to the 1st–50th private class each month)">
             <input type="number" className={inputCls} value={form.commissionRate * 100} onChange={(e) => setForm({ ...form, commissionRate: Number(e.target.value) / 100 })} />
           </Field>
+          <div className="mb-3">
+            <span className="block text-xs text-green-700 mb-1">Weekly off (no sessions can be booked on these days)</span>
+            <div className="flex flex-wrap gap-2">
+              {WEEKDAYS_SHORT.map((d, i) => {
+                const on = (form.weeklyOff || []).includes(i);
+                return (
+                  <button
+                    type="button"
+                    key={d}
+                    onClick={() =>
+                      setForm({ ...form, weeklyOff: on ? form.weeklyOff.filter((x) => x !== i) : [...(form.weeklyOff || []), i].sort() })
+                    }
+                    className={`px-3 py-1.5 rounded-full text-xs border ${on ? "bg-green-700 text-white border-green-700" : "border-green-100 text-green-700 hover:bg-green-50"}`}
+                  >
+                    {d}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
           <Field label="Monthly target (hours)">
             <input type="number" className={inputCls} value={form.monthlyTarget} onChange={(e) => setForm({ ...form, monthlyTarget: Number(e.target.value) })} />
           </Field>
@@ -2362,9 +2438,10 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
     return bookable <= 0;
   })();
   // A trainer can't be booked on a day they've booked off.
-  const trainerOnLeave = (timeOff || []).some(
-    (o) => formTrainerIds.includes(o.trainerId) && form.date >= o.startDate && form.date <= o.endDate
-  );
+  const unavailableReasons = formTrainerIds
+    .map((id) => trainerUnavailableReason(trainers.find((t) => t.id === id), form.date, timeOff))
+    .filter(Boolean);
+  const trainerOnLeave = unavailableReasons.length > 0;
   const canSubmit = !trainerConflict && !customerConflict && !customerOutOfClasses && !trainerOnLeave;
 
   // Previous/next session for whichever trainer + date/time is currently selected —
@@ -2445,7 +2522,7 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
         const customerBusy =
           classes.some((c) => c.customerId === form.customerId && c.date === date && rangesOverlap(start, end, parseHM(c.time), sessionEndMinutes(c))) ||
           occupiedCustomer.some((o) => o.date === date && rangesOverlap(start, end, o.start, o.end));
-        const onLeave = (timeOff || []).some((o) => formTrainerIds.includes(o.trainerId) && date >= o.startDate && date <= o.endDate);
+        const onLeave = formTrainerIds.some((id) => !!trainerUnavailableReason(trainers.find((t) => t.id === id), date, timeOff));
 
         if (trainerBusy || customerBusy || onLeave || toCreate.length >= capacity) { skipped++; return; }
         occupiedTrainer.push({ date, start, end });
@@ -2935,7 +3012,7 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
           )}
           {!trainerConflict && trainerOnLeave && (
             <div className="flex items-center gap-1 text-xs bg-red-50 text-red-600 rounded-md px-3 py-2 mb-3">
-              <AlertTriangle size={13} /> A selected trainer has booked time off covering this date.
+              <AlertTriangle size={13} /> {unavailableReasons.join(". ")}. Pick another day or trainer.
             </div>
           )}
           {customerConflict && (
