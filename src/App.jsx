@@ -335,6 +335,9 @@ const trainerNamesOf = (trainers, cls) =>
 // ---- Trainer availability: weekly off days + booked leave ----
 const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const WEEKDAYS_LONG = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+// A trainer who has resigned / been terminated has a last working day; once that
+// has passed they no longer appear when booking and can't be scheduled.
+const isDeparted = (trainer) => !!trainer.lastWorkingDay && trainer.lastWorkingDay < todayISO();
 const weekdayOf = (dateStr) => new Date(`${dateStr}T00:00:00`).getDay();
 const LEAVE_TYPES = [
   { id: "annual", label: "Annual leave" },
@@ -346,6 +349,7 @@ const leaveLabel = (o) => LEAVE_TYPES.find((l) => l.id === o.leaveType)?.label |
 // null if they're available. One place decides, so every booking check agrees.
 const trainerUnavailableReason = (trainer, dateStr, timeOff) => {
   if (!trainer || !dateStr) return null;
+  if (trainer.lastWorkingDay && dateStr > trainer.lastWorkingDay) return `${trainer.name} left on ${trainer.lastWorkingDay} and can't be scheduled after that`;
   const weekly = Array.isArray(trainer.weeklyOff) ? trainer.weeklyOff : [];
   if (weekly.includes(weekdayOf(dateStr))) return `${trainer.name} has a weekly off on ${WEEKDAYS_LONG[weekdayOf(dateStr)]}s`;
   const leave = (timeOff || []).find((o) => o.trainerId === trainer.id && dateStr >= o.startDate && dateStr <= o.endDate);
@@ -1681,7 +1685,7 @@ function Customers({ customers, setCustomers, insertCustomer, payments, setPayme
 function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeOff, onViewSchedule }) {
   const [open, setOpen] = useState(false);
   const [editingId, setEditingId] = useState(null);
-  const blankForm = { name: "", cred: "", baseSalary: 2000, commissionRate: 0.2, monthlyTarget: 130, weeklyOff: [], authEmail: "" };
+  const blankForm = { name: "", cred: "", baseSalary: 2000, commissionRate: 0.2, monthlyTarget: 130, weeklyOff: [], lastWorkingDay: "", authEmail: "" };
   const [form, setForm] = useState(blankForm);
   const [detailTrainerId, setDetailTrainerId] = useState(null);
   const [deleteTrainerTarget, setDeleteTrainerTarget] = useState(null);
@@ -1698,7 +1702,7 @@ function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeO
 
   const startEdit = (t) => {
     setEditingId(t.id);
-    setForm({ name: t.name, cred: t.cred, baseSalary: t.baseSalary, commissionRate: t.commissionRate, monthlyTarget: t.monthlyTarget, weeklyOff: Array.isArray(t.weeklyOff) ? t.weeklyOff : [], authEmail: t.authEmail || "" });
+    setForm({ name: t.name, cred: t.cred, baseSalary: t.baseSalary, commissionRate: t.commissionRate, monthlyTarget: t.monthlyTarget, weeklyOff: Array.isArray(t.weeklyOff) ? t.weeklyOff : [], lastWorkingDay: t.lastWorkingDay || "", authEmail: t.authEmail || "" });
     setOpen(true);
   };
 
@@ -1707,18 +1711,22 @@ function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeO
     if (editingId) {
       // weeklyOff is only written when it's in use (or was before), so a database
       // without that column keeps working for trainers who don't use it.
-      const { weeklyOff, ...rest } = form;
+      const { weeklyOff, lastWorkingDay, ...rest } = form;
       setTrainers((ts) =>
         ts.map((t) => {
           if (t.id !== editingId) return t;
           const next = { ...t, ...rest };
           if (weeklyOff.length || (Array.isArray(t.weeklyOff) && t.weeklyOff.length)) next.weeklyOff = weeklyOff;
+          if (lastWorkingDay || t.lastWorkingDay) next.lastWorkingDay = lastWorkingDay;
           return next;
         })
       );
     } else {
-      const { weeklyOff, ...rest } = form;
-      setTrainers((ts) => [...ts, { id: uid("t"), ...rest, ...(weeklyOff.length ? { weeklyOff } : {}) }]);
+      const { weeklyOff, lastWorkingDay, ...rest } = form;
+      setTrainers((ts) => [
+        ...ts,
+        { id: uid("t"), ...rest, ...(weeklyOff.length ? { weeklyOff } : {}), ...(lastWorkingDay ? { lastWorkingDay } : {}) },
+      ]);
     }
     setForm(blankForm);
     setOpen(false);
@@ -1776,6 +1784,12 @@ function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeO
               <span>Base salary</span><span className="text-green-900">{AED(t.baseSalary)}/mo</span>
               <span>Base commission</span><span className="text-green-900">{Math.round(t.commissionRate * 100)}% (1st–50th private class/mo) · 30% (51st–100th) · 40% (101st+)</span>
               <span>Monthly target</span><span className="text-green-900">{t.monthlyTarget} hours</span>
+              {t.lastWorkingDay && (
+                <>
+                  <span>Status</span>
+                  <span className="text-red-600">{isDeparted(t) ? "Left" : "Leaving"} · last day {t.lastWorkingDay}</span>
+                </>
+              )}
               <span>Weekly off</span>
               <span className="text-green-900">
                 {Array.isArray(t.weeklyOff) && t.weeklyOff.length ? t.weeklyOff.map((d) => WEEKDAYS_SHORT[d]).join(", ") : "None"}
@@ -1978,6 +1992,22 @@ function Trainers({ trainers, setTrainers, classes, customers, timeOff, setTimeO
               })}
             </div>
           </div>
+          <Field label="Last working day (only if she has resigned or been terminated)">
+            <input type="date" className={inputCls} value={form.lastWorkingDay || ""} onChange={(e) => setForm({ ...form, lastWorkingDay: e.target.value })} />
+          </Field>
+          {form.lastWorkingDay && (
+            <p className="text-[11px] text-green-600 mb-3">
+              After this date she won't appear when booking sessions and can't be scheduled. Her past sessions and commission history stay. Clear the date to reinstate her.
+            </p>
+          )}
+          {editingId && form.lastWorkingDay && (() => {
+            const later = classes.filter((c) => hasTrainer(c, editingId) && c.status === "scheduled" && c.date > form.lastWorkingDay).length;
+            return later > 0 ? (
+              <div className="flex items-center gap-1 text-xs bg-red-50 text-red-600 rounded-md px-3 py-2 mb-3">
+                <AlertTriangle size={13} /> {later} scheduled session{later === 1 ? " is" : "s are"} after this date. They won't move automatically, so reassign or cancel them.
+              </div>
+            ) : null;
+          })()}
           <Field label="Monthly target (hours)">
             <input type="number" className={inputCls} value={form.monthlyTarget} onChange={(e) => setForm({ ...form, monthlyTarget: Number(e.target.value) })} />
           </Field>
@@ -2277,7 +2307,7 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
   const [editingId, setEditingId] = useState(null);
   const activeCustomers = customers.filter((c) => (c.status || "active") === "active");
   const defaultCustomerId = activeCustomers[0]?.id || customers[0]?.id;
-  const blankForm = { date: todayISO(), time: "07:00", endTime: "08:00", trainerId: trainers[0]?.id, coTrainerIds: [], customerId: defaultCustomerId };
+  const blankForm = { date: todayISO(), time: "07:00", endTime: "08:00", trainerId: (trainers.find((t) => !isDeparted(t)) || trainers[0])?.id, coTrainerIds: [], customerId: defaultCustomerId };
   const [form, setForm] = useState(blankForm);
   const [extraSessions, setExtraSessions] = useState([]); // additional {date, time, endTime} rows for batch-booking
   const [batchSummary, setBatchSummary] = useState("");
@@ -2977,14 +3007,14 @@ function Schedule({ classes, setClasses, trainers, customers, setCustomers, time
               value={form.trainerId}
               onChange={(e) => setForm({ ...form, trainerId: e.target.value, coTrainerIds: (form.coTrainerIds || []).filter((id) => id !== e.target.value) })}
             >
-              {trainers.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+              {trainers.filter((t) => !isDeparted(t) || t.id === form.trainerId).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
             </select>
           </Field>
           {trainers.length > 1 && (
             <div className="mb-3">
               <span className="block text-xs text-green-700 mb-1">Additional trainers (optional — commission is split equally)</span>
               <div className="flex flex-wrap gap-2">
-                {trainers.filter((t) => t.id !== form.trainerId).map((t) => {
+                {trainers.filter((t) => t.id !== form.trainerId && !isDeparted(t)).map((t) => {
                   const on = (form.coTrainerIds || []).includes(t.id);
                   return (
                     <button
@@ -3381,6 +3411,10 @@ function CommissionTab({ trainers, classes, customers }) {
   const inPeriod = (dateStr) => (mode === "month" ? dateStr.startsWith(month) : dateStr >= startDate && dateStr <= endDate);
   const periodClasses = classes.filter((c) => inPeriod(c.date));
   const nameOf = (id) => customers.find((cu) => cu.id === id)?.name || "—";
+  // Base salary only applies while a trainer is still employed — no salary for
+  // periods that start after their last working day.
+  const periodStart = mode === "month" ? `${month}-01` : startDate;
+  const employedInPeriod = (t) => !t.lastWorkingDay || periodStart <= t.lastWorkingDay;
 
   const commissions = trainers.map((t) => {
     const lines = trainerCommissionBreakdown(t, periodClasses, customers);
@@ -3395,7 +3429,7 @@ function CommissionTab({ trainers, classes, customers }) {
       completed,
       billableCount: billableLines.length,
       commissionEarned,
-      total: t.baseSalary + commissionEarned,
+      total: (employedInPeriod(t) ? t.baseSalary : 0) + commissionEarned,
       trialCount,
       zeroPricedCount,
     };
@@ -3434,7 +3468,7 @@ function CommissionTab({ trainers, classes, customers }) {
               </span>
             </div>
             <div className="grid grid-cols-2 gap-y-1 text-sm text-green-700">
-              <span>Base salary</span><span className="text-green-900 text-right">{AED(c.trainer.baseSalary)}</span>
+              <span>Base salary</span><span className="text-green-900 text-right">{AED(employedInPeriod(c.trainer) ? c.trainer.baseSalary : 0)}</span>
               <span>Commission (tiered by monthly volume — {c.billableCount} billable classes)</span>
               <span className="text-green-900 text-right">{AED(c.commissionEarned)}</span>
               <span className="font-medium text-green-900 border-t border-gray-100 pt-1 mt-1">Total payout</span>
@@ -3937,6 +3971,17 @@ export default function App() {
   const myTrainer = trainers.find(
     (t) => t.authEmail && t.authEmail.trim().toLowerCase() === (session.user?.email || "").toLowerCase()
   );
+  if (myTrainer && isDeparted(myTrainer)) {
+    return (
+      <div className="min-h-screen bg-white flex items-center justify-center p-6">
+        <div className="max-w-sm text-center">
+          <div className="text-green-900 font-medium mb-2">Your access has ended</div>
+          <p className="text-green-700 text-sm mb-4">This account is no longer active. Please contact the studio if you think this is a mistake.</p>
+          <button onClick={() => supabase.auth.signOut()} className="text-sm text-green-700 underline">Sign out</button>
+        </div>
+      </div>
+    );
+  }
   if (myTrainer) {
     return <TrainerPortal trainer={myTrainer} classes={classes} setClasses={setClasses} customers={customers} userEmail={session.user.email} />;
   }
