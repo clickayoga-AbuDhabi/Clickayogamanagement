@@ -448,7 +448,7 @@ function TopBar({ tab, setTab, userEmail }) {
             <Sparkles size={18} />
             <span className="text-xs tracking-[0.25em] uppercase">Management System</span>
           </div>
-          <h1 className="mt-1 font-serif text-2xl leading-tight">Click A Yoga</h1>
+          <img src="/logo-horizontal.png" alt="Click A Yoga" className="mt-3 h-12 w-auto max-w-full" />
           <p className="text-xs text-green-600 mt-1">Abu Dhabi · Naturopathy-led practice</p>
         </div>
         <nav className="px-3 py-4 space-y-1">
@@ -3686,7 +3686,7 @@ function LoginScreen() {
           <Sparkles size={18} />
           <span className="text-xs tracking-[0.25em] uppercase">Management System</span>
         </div>
-        <h1 className="font-serif text-2xl text-green-900 mb-4">Click A Yoga</h1>
+        <img src="/logo-horizontal.png" alt="Click A Yoga" className="h-14 w-auto max-w-full mb-4" />
         <form onSubmit={submit}>
           <Field label="Email">
             <input type="email" className={inputCls} value={email} onChange={(e) => setEmail(e.target.value)} required />
@@ -3754,10 +3754,8 @@ function TrainerPortal({ trainer, classes, setClasses, customers, userEmail }) {
     <div className="min-h-screen bg-white">
       <div className="border-b border-green-100 px-6 py-5 flex items-center justify-between">
         <div>
-          <div className="flex items-center gap-2 text-green-500 mb-1">
-            <Sparkles size={16} />
-            <span className="text-xs tracking-[0.25em] uppercase">Trainer Portal</span>
-          </div>
+          <img src="/logo-horizontal.png" alt="Click A Yoga" className="h-10 w-auto max-w-full mb-2" />
+          <div className="text-xs tracking-[0.25em] uppercase text-green-500 mb-1">Trainer Portal</div>
           <h1 className="font-serif text-xl text-green-900">{trainer.name}</h1>
           <div className="text-xs text-green-600">{userEmail}</div>
         </div>
