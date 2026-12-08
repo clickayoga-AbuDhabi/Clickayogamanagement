@@ -449,7 +449,6 @@ function TopBar({ tab, setTab, userEmail }) {
             <span className="text-xs tracking-[0.25em] uppercase">Management System</span>
           </div>
           <img src="/logo-horizontal.png" alt="Click A Yoga" className="mt-3 h-12 w-auto max-w-full" />
-          <p className="text-xs text-green-600 mt-1">Abu Dhabi · Naturopathy-led practice</p>
         </div>
         <nav className="px-3 py-4 space-y-1">
           {items.map(({ id, label, icon: Icon }) => (
